@@ -1,0 +1,31 @@
+# Maven build outputs
+app/target/
+*.jar
+*.war
+*.ear
+*.class
+
+# Secrets & local env files (never commit real credentials)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+
+# Generated PoC evidence / SBOM outputs (CI produces these)
+*.sbom.json
+sbom-*.json
+provenance-*.json
+evidence-*.json
+*.sig
+*.att
+*.bundle
+
+# IDE & OS files
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

@@ -1,0 +1,187 @@
+name: CD - Pre-Deploy Verify Gate (Module 07)
+
+on:
+  workflow_call:
+    inputs:
+      image_ref:
+        description: "Immutable image reference including @sha256:... digest"
+        required: true
+        type: string
+      expected_identity:
+        description: "Exact Fulcio/OIDC signer identity URI expected to have signed the image"
+        required: true
+        type: string
+      expected_oidc_issuer:
+        description: "Expected OIDC issuer URL"
+        required: false
+        type: string
+        default: "https://token.actions.githubusercontent.com"
+
+  workflow_dispatch:
+    inputs:
+      image_ref:
+        description: "Immutable image ref to verify (ghcr.io/<owner>/<repo>@sha256:<64-hex>)"
+        required: true
+        type: string
+      expected_identity:
+        description: "Expected signer identity URI (leave blank for default main ci-sign-attest.yml)"
+        required: false
+        type: string
+        default: ""
+      expected_oidc_issuer:
+        description: "Expected OIDC issuer URL"
+        required: false
+        type: string
+        default: "https://token.actions.githubusercontent.com"
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  verify-before-deploy:
+    name: Verify Signature, Provenance, SBOM & Rekor (Fail-Closed)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve verification parameters & enforce immutable digest
+        id: cfg
+        shell: bash
+        env:
+          INPUT_REF: ${{ inputs.image_ref }}
+          INPUT_ID: ${{ inputs.expected_identity }}
+          INPUT_ISSUER: ${{ inputs.expected_oidc_issuer }}
+        run: |
+          set -euo pipefail
+
+          # Fail closed: NEVER allow mutable tags like :latest or :v1
+          if [[ ! "$INPUT_REF" =~ ^[^[:space:]]+@sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::DENIED — Artifact must be referenced by immutable @sha256:<64-hex> digest. Got: ${INPUT_REF}"
+            exit 1
+          fi
+
+          EXPECTED_ID="$INPUT_ID"
+          if [[ -z "$EXPECTED_ID" ]]; then
+            EXPECTED_ID="https://github.com/${{ github.repository }}/.github/workflows/ci-sign-attest.yml@refs/heads/main"
+          fi
+
+          echo "image_ref=${INPUT_REF}" >> "$GITHUB_OUTPUT"
+          echo "expected_identity=${EXPECTED_ID}" >> "$GITHUB_OUTPUT"
+          echo "expected_issuer=${INPUT_ISSUER}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry (read-only)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign (Sigstore)
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Verify image signature & Rekor transparency log entry
+        id: verify_sig
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.cfg.outputs.image_ref }}
+          EXPECTED_ID: ${{ steps.cfg.outputs.expected_identity }}
+          EXPECTED_ISSUER: ${{ steps.cfg.outputs.expected_issuer }}
+        run: |
+          set -euo pipefail
+          cosign verify \
+            --certificate-oidc-issuer "$EXPECTED_ISSUER" \
+            --certificate-identity "$EXPECTED_ID" \
+            "$IMAGE_REF" > sig-verify.json
+          echo "Signature + Rekor verification: PASSED"
+
+      - name: Verify SLSA Provenance v1 attestation (+ Rekor)
+        id: verify_prov
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.cfg.outputs.image_ref }}
+          EXPECTED_ID: ${{ steps.cfg.outputs.expected_identity }}
+          EXPECTED_ISSUER: ${{ steps.cfg.outputs.expected_issuer }}
+        run: |
+          set -euo pipefail
+          cosign verify-attestation \
+            --type slsaprovenance1 \
+            --certificate-oidc-issuer "$EXPECTED_ISSUER" \
+            --certificate-identity "$EXPECTED_ID" \
+            "$IMAGE_REF" > provenance-verify.json
+          echo "SLSA Provenance v1 verification: PASSED"
+
+      - name: Verify CycloneDX SBOM attestation (+ Rekor)
+        id: verify_sbom
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.cfg.outputs.image_ref }}
+          EXPECTED_ID: ${{ steps.cfg.outputs.expected_identity }}
+          EXPECTED_ISSUER: ${{ steps.cfg.outputs.expected_issuer }}
+        run: |
+          set -euo pipefail
+          cosign verify-attestation \
+            --type cyclonedx \
+            --certificate-oidc-issuer "$EXPECTED_ISSUER" \
+            --certificate-identity "$EXPECTED_ID" \
+            "$IMAGE_REF" > sbom-verify.json
+          echo "CycloneDX SBOM verification: PASSED"
+
+      - name: Build Pre-Deploy Evidence Bundle (per Proposal Slide 10)
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.cfg.outputs.image_ref }}
+          EXPECTED_ID: ${{ steps.cfg.outputs.expected_identity }}
+          EXPECTED_ISSUER: ${{ steps.cfg.outputs.expected_issuer }}
+        run: |
+          set -euo pipefail
+          DIGEST="${IMAGE_REF##*@}"
+          jq -n \
+            --arg image_ref "$IMAGE_REF" \
+            --arg digest "$DIGEST" \
+            --arg builder_id "$EXPECTED_ID" \
+            --arg oidc_issuer "$EXPECTED_ISSUER" \
+            --arg verified_at "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+            --arg run_id "${{ github.run_id }}" \
+            '{
+              decision: "ALLOW",
+              deployImageRef: $image_ref,
+              deployImageDigest: $digest,
+              sbomAttestationVerified: true,
+              provenanceAttestationVerified: true,
+              builderIdentity: $builder_id,
+              builderSvid: "PENDING_PHASE_2 (GitHub OIDC identity used in Phase 1)",
+              buildRunnerDigest: "PENDING_PHASE_2 (self-hosted hardened runner image digest)",
+              oidcIssuer: $oidc_issuer,
+              rekorVerificationResult: "VERIFIED (Sigstore transparency log inclusion checked by Cosign)",
+              verifiedAt: $verified_at,
+              verificationRunId: $run_id
+            }' > evidence-bundle.json
+
+          cat evidence-bundle.json
+
+          {
+            echo "### Pre-Deploy Verification Gate — ALLOW ✅"
+            echo ""
+            echo "All Module 07 checks passed (fail-closed):"
+            echo "- Immutable digest enforced: \`${DIGEST}\`"
+            echo "- Signature + Rekor log entry: **VERIFIED**"
+            echo "- SLSA Provenance v1 attestation: **VERIFIED**"
+            echo "- CycloneDX SBOM attestation: **VERIFIED**"
+            echo "- Signer identity matched: \`${EXPECTED_ID}\`"
+            echo ""
+            echo "Evidence bundle attached as workflow artifact (\`evidence-bundle.json\`)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Pre-Deploy Evidence Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: module07-pre-deploy-evidence-${{ github.run_id }}
+          path: |
+            evidence-bundle.json
+            sig-verify.json
+            provenance-verify.json
+            sbom-verify.json
+          retention-days: 30
